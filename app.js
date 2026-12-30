@@ -1,766 +1,882 @@
+from __future__ import annotations
 
-const STORAGE_KEYS = {
-  apiUrl: "vtt_api_url",
-  token: "vtt_token",
-  user: "vtt_user",
-  campaignId: "vtt_campaign_id",
-};
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Literal
 
-const state = {
-  apiUrl: localStorage.getItem(STORAGE_KEYS.apiUrl) || "http://127.0.0.1:8000",
-  token: localStorage.getItem(STORAGE_KEYS.token) || "",
-  user: JSON.parse(localStorage.getItem(STORAGE_KEYS.user) || "null"),
-  campaigns: [],
-  users: [],
-  campaignId: Number(localStorage.getItem(STORAGE_KEYS.campaignId) || "1"),
-  campaign: null,
-  pollTimer: null,
-  mapImage: null,
-  mapImageUrl: "",
-  // Canvas camera & interaction
-  camX: 0,
-  camY: 0,
-  zoom: 1,
-  fogPaintMode: false,
-  draggingTokenId: null,
-  panning: false,
-  pointers: new Map(),
-  lastPinchDist: null,
-  dragOffsetX: 0,
-  dragOffsetY: 0,
-};
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
-const el = (id) => document.getElementById(id);
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = Path(os.getenv("VTT_DB_PATH", str(BASE_DIR / "vtt.db")))
+SESSION_TTL_DAYS = int(os.getenv("VTT_SESSION_TTL_DAYS", "14"))
 
-function setApiUrl(url) {
-  state.apiUrl = url.replace(/\/+$/, "");
-  localStorage.setItem(STORAGE_KEYS.apiUrl, state.apiUrl);
-  el("api-url-input").value = state.apiUrl;
-}
+DEFAULT_ORIGINS = [
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+    "http://192.168.1.103:5500",
+    "http://192.168.1.103:8080",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
 
-async function api(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
-  if (options.body && !(options.body instanceof FormData)) {
-    headers["Content-Type"] = "application/json";
-  }
-  if (state.token) {
-    headers["Authorization"] = `Bearer ${state.token}`;
-  }
-  const res = await fetch(`${state.apiUrl}${path}`, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || data.detail || `HTTP ${res.status}`);
-  }
-  return data;
-}
+env_origins = [
+    o.strip()
+    for o in os.getenv("VTT_CORS_ORIGINS", "").split(",")
+    if o.strip()
+]
+allow_origin_regex = os.getenv(
+    "VTT_CORS_ORIGIN_REGEX",
+    r"^https://[a-zA-Z0-9-]+\.github\.io$|^http://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$",
+)
 
-function setStatus(online) {
-  const pill = el("status-pill");
-  pill.textContent = online ? "Online" : "Offline";
-  pill.className = `pill ${online ? "pill-ok" : "pill-off"}`;
-}
 
-function applyRoleClasses() {
-  document.body.classList.toggle("role-gm", state.user?.role === "gm");
-}
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
 
-function showAuth() {
-  el("auth-view").classList.remove("hidden");
-  el("app-view").classList.add("hidden");
-  el("bottom-nav").classList.add("hidden");
-  el("btn-logout").classList.add("hidden");
-  el("campaign-select").classList.add("hidden");
-  stopPolling();
-}
 
-function showApp() {
-  applyRoleClasses();
-  el("auth-view").classList.add("hidden");
-  el("app-view").classList.remove("hidden");
-  el("bottom-nav").classList.remove("hidden");
-  el("btn-logout").classList.remove("hidden");
-  el("campaign-select").classList.remove("hidden");
-  startPolling();
-  refreshAll();
-}
+app = FastAPI(title="Mesa VTT Local Backend", version="1.0.1", lifespan=lifespan)
 
-function startPolling() {
-  stopPolling();
-  state.pollTimer = setInterval(() => {
-    if (state.token && document.visibilityState === "visible" && !state.draggingTokenId) {
-      refreshCampaignState().catch(() => setStatus(false));
-    }
-  }, 2500);
-}
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(dict.fromkeys(DEFAULT_ORIGINS + env_origins)),
+    allow_origin_regex=allow_origin_regex if allow_origin_regex else None,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
 
-function stopPolling() {
-  if (state.pollTimer) {
-    clearInterval(state.pollTimer);
-    state.pollTimer = null;
-  }
-}
 
-async function refreshAll() {
-  try {
-    await api("/health");
-    setStatus(true);
-    const [campaigns, users] = await Promise.all([api("/campaigns"), api("/users")]);
-    state.campaigns = campaigns;
-    state.users = users;
-
-    const select = el("campaign-select");
-    select.innerHTML = campaigns
-      .map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`)
-      .join("");
-    if (!campaigns.some((c) => c.id === state.campaignId) && campaigns.length) {
-      state.campaignId = campaigns[0].id;
-    }
-    select.value = String(state.campaignId);
-
-    populateOwnerSelects();
-    await refreshCampaignState();
-  } catch (err) {
-    setStatus(false);
-    console.warn(err);
-  }
-}
-
-function populateOwnerSelects() {
-  const options = state.users
-    .filter((u) => u.role === "player")
-    .map((u) => `<option value="${u.id}">${escapeHtml(u.display_name)} (${u.username})</option>`)
-    .join("");
-  el("token-owner-select").innerHTML = `<option value="">Sem dono (NPC/Monstro)</option>${options}`;
-  el("sheet-new-owner").innerHTML = `<option value="">NPC / Sem jogador</option>${options}`;
-}
-
-async function refreshCampaignState() {
-  if (!state.campaignId) return;
-  const camp = await api(`/campaigns/${state.campaignId}/state`);
-  setStatus(true);
-  state.campaign = camp;
-
-  el("campaign-title").textContent = camp.name;
-
-  const banner = el("notice-banner");
-  if (camp.notice) {
-    banner.textContent = `Aviso do Mestre: ${camp.notice}`;
-    banner.classList.remove("hidden");
-  } else {
-    banner.classList.add("hidden");
-  }
-
-  // Sincroniza imagem do mapa
-  if (camp.map_url && camp.map_url !== state.mapImageUrl) {
-    state.mapImageUrl = camp.map_url;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      state.mapImage = img;
-      drawCanvas();
-    };
-    img.src = camp.map_url;
-  } else if (!camp.map_url) {
-    state.mapImage = null;
-    state.mapImageUrl = "";
-  }
-
-  // Inputs do GM (evita sobrescrever se estiver focado)
-  if (document.activeElement !== el("map-url-input")) el("map-url-input").value = camp.map_url || "";
-  if (document.activeElement !== el("grid-size-input")) el("grid-size-input").value = camp.grid_size || 56;
-  el("fog-enabled-input").checked = Boolean(camp.fog_enabled);
-
-  if (document.activeElement !== el("diary-text")) el("diary-text").value = camp.session_diary || "";
-  if (document.activeElement !== el("lore-text")) el("lore-text").value = camp.lore || "";
-  if (document.activeElement !== el("gm-secrets-text") && camp.gm_secret_notes !== null) {
-    el("gm-secrets-text").value = camp.gm_secret_notes || "";
-  }
-
-  renderTokenList();
-  renderSheets();
-  renderMessages();
-  drawCanvas();
-}
-
-function escapeHtml(str) {
-  return String(str ?? "")
-    .replaceAll("&", "&")
-    .replaceAll("<", "<")
-    .replaceAll(">", ">")
-    .replaceAll('"', """);
-}
-
-// ---------- Canvas (Pan, Zoom, Grid, Névoa, Tokens) ----------
-const canvas = el("map-canvas");
-const ctx = canvas.getContext("2d");
-
-function resizeCanvas() {
-  const rect = canvas.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  drawCanvas();
-}
-
-function screenToWorld(sx, sy) {
-  return {
-    x: (sx - state.camX) / state.zoom,
-    y: (sy - state.camY) / state.zoom,
-  };
-}
-
-function drawCanvas() {
-  if (!canvas.width || !canvas.height) return;
-  const dpr = window.devicePixelRatio || 1;
-  const w = canvas.width / dpr;
-  const h = canvas.height / dpr;
-  const camp = state.campaign;
-  const grid = camp?.grid_size || 56;
-
-  ctx.clearRect(0, 0, w, h);
-  ctx.save();
-  ctx.translate(state.camX, state.camY);
-  ctx.scale(state.zoom, state.zoom);
-
-  if (state.mapImage) {
-    ctx.drawImage(state.mapImage, 0, 0, 1200, 800);
-  } else {
-    ctx.fillStyle = "#0e1629";
-    ctx.fillRect(0, 0, 1200, 800);
-  }
-
-  // Grid
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
-  ctx.lineWidth = 1;
-  for (let x = 0; x <= 1200; x += grid) {
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, 800);
-    ctx.stroke();
-  }
-  for (let y = 0; y <= 800; y += grid) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(1200, y);
-    ctx.stroke();
-  }
-
-  // Tokens
-  const tokens = camp?.tokens || [];
-  for (const t of tokens) {
-    const r = (t.size || 44) / 2;
-    ctx.beginPath();
-    ctx.arc(t.x, t.y, r, 0, Math.PI * 2);
-    ctx.fillStyle = t.color || "#38bdf8";
-    ctx.fill();
-    ctx.lineWidth = 2.5;
-    ctx.strokeStyle = t.is_visible_to_players ? "#ffffff" : "#f59e0b";
-    ctx.stroke();
-
-    ctx.fillStyle = "#061324";
-    ctx.font = "bold 12px system-ui";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(t.name.slice(0, 10), t.x, t.y);
-  }
-
-  // Névoa por célula
-  if (camp?.fog_enabled) {
-    const fogSet = new Set(camp.fog_cells || []);
-    ctx.fillStyle = "rgba(5, 8, 18, 0.78)";
-    for (const key of fogSet) {
-      const [gx, gy] = key.split(",").map(Number);
-      if (Number.isFinite(gx) && Number.isFinite(gy)) {
-        ctx.fillRect(gx * grid, gy * grid, grid, grid);
-      }
-    }
-  }
-
-  ctx.restore();
-}
-
-function canMoveToken(token) {
-  if (!state.user) return false;
-  if (state.user.role === "gm") return true;
-  return token.owner_user_id === state.user.id;
-}
-
-function hitTestToken(wx, wy) {
-  const tokens = state.campaign?.tokens || [];
-  for (let i = tokens.length - 1; i >= 0; i--) {
-    const t = tokens[i];
-    const r = (t.size || 44) / 2;
-    const dx = wx - t.x;
-    const dy = wy - t.y;
-    if (dx * dx + dy * dy <= r * r) return t;
-  }
-  return null;
-}
-
-canvas.addEventListener("pointerdown", (e) => {
-  canvas.setPointerCapture(e.pointerId);
-  state.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-  const rect = canvas.getBoundingClientRect();
-  const sx = e.clientX - rect.left;
-  const sy = e.clientY - rect.top;
-  const world = screenToWorld(sx, sy);
-
-  if (state.pointers.size === 2) {
-    const pts = [...state.pointers.values()];
-    state.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-    state.draggingTokenId = null;
-    state.panning = false;
-    return;
-  }
-
-  if (state.fogPaintMode && state.user?.role === "gm" && state.campaign) {
-    const grid = state.campaign.grid_size || 56;
-    const gx = Math.floor(world.x / grid);
-    const gy = Math.floor(world.y / grid);
-    const key = `${gx},${gy}`;
-    const cells = new Set(state.campaign.fog_cells || []);
-    if (cells.has(key)) cells.delete(key);
-    else cells.add(key);
-    state.campaign.fog_cells = [...cells];
-    drawCanvas();
-    api(`/campaigns/${state.campaignId}`, {
-      method: "PUT",
-      body: JSON.stringify({ fog_cells: state.campaign.fog_cells }),
-    }).catch(() => {});
-    return;
-  }
-
-  const hit = hitTestToken(world.x, world.y);
-  if (hit && canMoveToken(hit)) {
-    state.draggingTokenId = hit.id;
-    state.dragOffsetX = world.x - hit.x;
-    state.dragOffsetY = world.y - hit.y;
-  } else {
-    state.panning = true;
-    state.dragOffsetX = e.clientX - state.camX;
-    state.dragOffsetY = e.clientY - state.camY;
-  }
-});
-
-canvas.addEventListener("pointermove", (e) => {
-  if (!state.pointers.has(e.pointerId)) return;
-  state.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-  if (state.pointers.size === 2) {
-    const pts = [...state.pointers.values()];
-    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-    if (state.lastPinchDist) {
-      state.zoom = Math.min(2.5, Math.max(0.4, state.zoom * (dist / state.lastPinchDist)));
-      drawCanvas();
-    }
-    state.lastPinchDist = dist;
-    return;
-  }
-
-  if (state.draggingTokenId && state.campaign) {
-    const rect = canvas.getBoundingClientRect();
-    const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
-    const tok = state.campaign.tokens.find((t) => t.id === state.draggingTokenId);
-    if (tok) {
-      tok.x = Math.max(20, Math.min(1180, world.x - state.dragOffsetX));
-      tok.y = Math.max(20, Math.min(780, world.y - state.dragOffsetY));
-      drawCanvas();
-    }
-  } else if (state.panning) {
-    state.camX = e.clientX - state.dragOffsetX;
-    state.camY = e.clientY - state.dragOffsetY;
-    drawCanvas();
-  }
-});
-
-function finishPointer(e) {
-  state.pointers.delete(e.pointerId);
-  if (state.pointers.size < 2) state.lastPinchDist = null;
-
-  if (state.draggingTokenId && state.campaign) {
-    const tok = state.campaign.tokens.find((t) => t.id === state.draggingTokenId);
-    state.draggingTokenId = null;
-    if (tok) {
-      api(`/campaigns/${state.campaignId}/tokens/${tok.id}`, {
-        method: "PUT",
-        body: JSON.stringify({ x: tok.x, y: tok.y }),
-      }).catch((err) => alert(err.message));
-    }
-  }
-  state.panning = false;
-}
-
-canvas.addEventListener("pointerup", finishPointer);
-canvas.addEventListener("pointercancel", finishPointer);
-
-canvas.addEventListener(
-  "wheel",
-  (e) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.1 : 0.9;
-    state.zoom = Math.min(2.5, Math.max(0.4, state.zoom * factor));
-    drawCanvas();
-  },
-  { passive: false }
-);
-
-// ---------- Renderização de Tokens, Fichas e Chat ----------
-function renderTokenList() {
-  const wrap = el("gm-token-list");
-  const tokens = state.campaign?.tokens || [];
-  wrap.innerHTML = tokens
-    .map(
-      (t) => `
-      <div class="token-row">
-        <span><strong style="color:${escapeHtml(t.color)}">●</strong> ${escapeHtml(t.name)} ${t.is_visible_to_players ? "" : "(oculto)"}</span>
-        <div class="row-gap">
-          <button class="btn btn-sm btn-ghost" data-toggle-vis="${t.id}" data-vis="${t.is_visible_to_players ? 0 : 1}">${t.is_visible_to_players ? "Ocultar" : "Mostrar"}</button>
-          <button class="btn btn-sm btn-danger" data-del-token="${t.id}">X</button>
-        </div>
-      </div>`
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": exc.detail, "code": exc.status_code},
     )
-    .join("");
-}
 
-function renderSheets() {
-  const wrap = el("sheets-grid");
-  const sheets = state.campaign?.sheets || [];
-  if (!sheets.length) {
-    wrap.innerHTML = `<div class="card muted">Nenhuma ficha disponível para o seu perfil nesta campanha.</div>`;
-    return;
-  }
 
-  wrap.innerHTML = sheets
-    .map((s) => {
-      const stats = s.stats || {};
-      const invText = (s.inventory || []).join(", ");
-      return `
-        <form class="card stack sheet-card" data-sheet-id="${s.id}">
-          <div class="row-gap">
-            <input name="character_name" value="${escapeHtml(s.character_name)}" class="grow" />
-            <span class="pill pill-ok">${s.is_npc ? "NPC" : "PC"}</span>
-          </div>
-          <div class="row-gap">
-            <input name="class_role" value="${escapeHtml(s.class_role || "")}" placeholder="Classe" class="grow" />
-            <label class="field compact"><span>Nv</span><input name="level" type="number" value="${s.level}" /></label>
-          </div>
-          <div class="row-gap">
-            <label class="field compact"><span>PV</span><input name="hp_current" type="number" value="${s.hp_current}" /></label>
-            <label class="field compact"><span>PV Max</span><input name="hp_max" type="number" value="${s.hp_max}" /></label>
-            <label class="field compact"><span>PM</span><input name="mp_current" type="number" value="${s.mp_current}" /></label>
-            <label class="field compact"><span>PM Max</span><input name="mp_max" type="number" value="${s.mp_max}" /></label>
-          </div>
-          <div class="stats-grid">
-            ${["FOR", "DES", "CON", "INT", "SAB", "CAR"]
-              .map(
-                (k) => `<label class="field"><span>${k}</span><input name="stat_${k}" type="number" value="${stats[k] ?? 10}" /></label>`
-              )
-              .join("")}
-          </div>
-          <label class="field">
-            <span>Inventário (separado por vírgula)</span>
-            <input name="inventory" value="${escapeHtml(invText)}" />
-          </label>
-          <label class="field">
-            <span>Anotações</span>
-            <textarea name="notes" rows="2">${escapeHtml(s.notes || "")}</textarea>
-          </label>
-          <button class="btn btn-primary btn-sm" type="submit">Salvar Ficha</button>
-        </form>`;
-    })
-    .join("");
-}
-
-function renderMessages() {
-  const msgs = state.campaign?.messages || [];
-  const chatHtml = msgs
-    .map(
-      (m) => `
-      <div class="log-item ${m.kind}">
-        <strong>${escapeHtml(m.author_name)}</strong>: ${escapeHtml(m.content)}
-      </div>`
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"error": "Erro interno no servidor Python.", "detail": str(exc)},
     )
-    .join("");
-  el("chat-messages").innerHTML = chatHtml;
-  el("dice-log").innerHTML = msgs
-    .filter((m) => m.kind === "roll")
-    .slice(-12)
-    .reverse()
-    .map((m) => `<div class="log-item roll"><strong>${escapeHtml(m.author_name)}</strong>: ${escapeHtml(m.content)}</div>`)
-    .join("");
-}
 
-// ---------- Eventos da UI ----------
-el("btn-server-config").addEventListener("click", () => {
-  el("api-url-input").value = state.apiUrl;
-  el("health-result").textContent = "";
-  el("server-dialog").showModal();
-});
 
-el("btn-test-health").addEventListener("click", async () => {
-  setApiUrl(el("api-url-input").value);
-  try {
-    const r = await api("/health");
-    el("health-result").textContent = `OK (${r.status})`;
-    setStatus(true);
-  } catch (err) {
-    el("health-result").textContent = `Falha: ${err.message}`;
-    setStatus(false);
-  }
-});
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
-el("server-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  setApiUrl(el("api-url-input").value);
-  el("server-dialog").close();
-  if (state.token) refreshAll();
-});
 
-el("tab-login").addEventListener("click", () => {
-  el("tab-login").classList.add("active");
-  el("tab-register").classList.remove("active");
-  el("login-form").classList.remove("hidden");
-  el("register-form").classList.add("hidden");
-});
+def iso_now() -> str:
+    return utc_now().isoformat()
 
-el("tab-register").addEventListener("click", () => {
-  el("tab-register").classList.add("active");
-  el("tab-login").classList.remove("active");
-  el("register-form").classList.remove("hidden");
-  el("login-form").classList.add("hidden");
-});
 
-async function handleAuth(endpoint, payload) {
-  el("auth-error").classList.add("hidden");
-  try {
-    const data = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });
-    state.token = data.token;
-    state.user = data.user;
-    localStorage.setItem(STORAGE_KEYS.token, state.token);
-    localStorage.setItem(STORAGE_KEYS.user, JSON.stringify(state.user));
-    showApp();
-  } catch (err) {
-    el("auth-error").textContent = err.message;
-    el("auth-error").classList.remove("hidden");
-  }
-}
+def get_conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=15, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    return conn
 
-el("login-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const fd = new FormData(e.target);
-  handleAuth("/auth/login", Object.fromEntries(fd.entries()));
-});
 
-el("register-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const fd = new FormData(e.target);
-  handleAuth("/auth/register", Object.fromEntries(fd.entries()));
-});
+def hash_password(password: str, salt_hex: str | None = None) -> tuple[str, str]:
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 210_000)
+    return dk.hex(), salt.hex()
 
-el("btn-logout").addEventListener("click", async () => {
-  try { await api("/auth/logout", { method: "POST" }); } catch {}
-  localStorage.removeItem(STORAGE_KEYS.token);
-  localStorage.removeItem(STORAGE_KEYS.user);
-  state.token = "";
-  state.user = null;
-  showAuth();
-});
 
-document.querySelectorAll(".nav-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const tab = btn.dataset.tab;
-    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-    el(`tab-${tab}`).classList.add("active");
-    if (tab === "map") resizeCanvas();
-  });
-});
+def verify_password(password: str, password_hash: str, salt_hex: str) -> bool:
+    computed, _ = hash_password(password, salt_hex)
+    return hmac.compare_digest(computed, password_hash)
 
-el("campaign-select").addEventListener("change", (e) => {
-  state.campaignId = Number(e.target.value);
-  localStorage.setItem(STORAGE_KEYS.campaignId, String(state.campaignId));
-  refreshCampaignState();
-});
 
-document.querySelectorAll("[data-dice]").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const sides = Number(btn.dataset.dice);
-    const count = Number(el("dice-count").value || 1);
-    const modifier = Number(el("dice-mod").value || 0);
-    const label = el("dice-label").value || "";
-    try {
-      await api(`/campaigns/${state.campaignId}/rolls`, {
-        method: "POST",
-        body: JSON.stringify({ sides, count, modifier, label }),
-      });
-      refreshCampaignState();
-    } catch (err) {
-      alert(err.message);
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('gm', 'player')),
+                password_hash TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS campaigns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                map_url TEXT NOT NULL DEFAULT '',
+                grid_size INTEGER NOT NULL DEFAULT 56,
+                fog_enabled INTEGER NOT NULL DEFAULT 0,
+                fog_cells_json TEXT NOT NULL DEFAULT '[]',
+                notice TEXT NOT NULL DEFAULT '',
+                session_diary TEXT NOT NULL DEFAULT '',
+                lore TEXT NOT NULL DEFAULT '',
+                gm_secret_notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                x REAL NOT NULL DEFAULT 120,
+                y REAL NOT NULL DEFAULT 120,
+                color TEXT NOT NULL DEFAULT '#38bdf8',
+                size INTEGER NOT NULL DEFAULT 42,
+                owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                is_visible_to_players INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sheets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+                user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                character_name TEXT NOT NULL,
+                is_npc INTEGER NOT NULL DEFAULT 0,
+                class_role TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 1,
+                hp_current INTEGER NOT NULL DEFAULT 20,
+                hp_max INTEGER NOT NULL DEFAULT 20,
+                mp_current INTEGER NOT NULL DEFAULT 10,
+                mp_max INTEGER NOT NULL DEFAULT 10,
+                stats_json TEXT NOT NULL DEFAULT '{"FOR":10,"DES":10,"CON":10,"INT":10,"SAB":10,"CAR":10}',
+                inventory_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+                user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                author_name TEXT NOT NULL,
+                author_role TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'chat',
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+        count = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+        if count == 0:
+            now = iso_now()
+            gm_hash, gm_salt = hash_password("mestre123")
+            p_hash, p_salt = hash_password("jogador123")
+            conn.execute(
+                "INSERT INTO users (username, display_name, role, password_hash, salt, created_at) VALUES (?, ?, 'gm', ?, ?, ?)",
+                ("mestre", "Mestre Supremo", gm_hash, gm_salt, now),
+            )
+            conn.execute(
+                "INSERT INTO users (username, display_name, role, password_hash, salt, created_at) VALUES (?, ?, 'player', ?, ?, ?)",
+                ("jogador1", "Lyra (Jogador)", p_hash, p_salt, now),
+            )
+            gm_id = conn.execute("SELECT id FROM users WHERE username = 'mestre'").fetchone()["id"]
+            p_id = conn.execute("SELECT id FROM users WHERE username = 'jogador1'").fetchone()["id"]
+
+            cur = conn.execute(
+                """
+                INSERT INTO campaigns (
+                    name, owner_id, map_url, grid_size, fog_enabled, fog_cells_json,
+                    notice, session_diary, lore, gm_secret_notes, created_at, updated_at
+                ) VALUES (?, ?, '', 56, 0, '[]', 'Bem-vindos à taverna!',
+                    'Sessão 01: O grupo aceitou o contrato nas ruínas.',
+                    'As Terras Cinzentas guardam relíquias antigas.',
+                    'O taverneiro trabalha para o Sindicato das Sombras.', ?, ?)
+                """,
+                ("Crônicas de Valoria", gm_id, now, now),
+            )
+            camp_id = cur.lastrowid
+
+            conn.execute(
+                """
+                INSERT INTO tokens (campaign_id, name, x, y, color, size, owner_user_id, is_visible_to_players, updated_at)
+                VALUES (?, 'Lyra', 168, 168, '#22c55e', 44, ?, 1, ?)
+                """,
+                (camp_id, p_id, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO tokens (campaign_id, name, x, y, color, size, owner_user_id, is_visible_to_players, updated_at)
+                VALUES (?, 'Goblin Sentinela', 392, 224, '#ef4444', 44, NULL, 0, ?)
+                """,
+                (camp_id, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO sheets (
+                    campaign_id, user_id, character_name, is_npc, class_role, level,
+                    hp_current, hp_max, mp_current, mp_max, stats_json, inventory_json, notes, updated_at
+                ) VALUES (?, ?, 'Lyra Vento-Lâmina', 0, 'Patrulheira', 3, 28, 28, 12, 12,
+                    '{"FOR":12,"DES":17,"CON":14,"INT":11,"SAB":15,"CAR":10}',
+                    '["Arco longo","20 flechas","Poção de cura"]', 'Olhos atentos na floresta.', ?)
+                """,
+                (camp_id, p_id, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO sheets (
+                    campaign_id, user_id, character_name, is_npc, class_role, level,
+                    hp_current, hp_max, mp_current, mp_max, stats_json, inventory_json, notes, updated_at
+                ) VALUES (?, NULL, 'Vaelen (NPC)', 1, 'Informante', 5, 35, 35, 0, 0,
+                    '{"FOR":10,"DES":14,"CON":12,"INT":16,"SAB":13,"CAR":15}',
+                    '["Adaga oculta","Chave de bronze"]', 'Só fala mediante ouro.', ?)
+                """,
+                (camp_id, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO chat_messages (campaign_id, user_id, author_name, author_role, kind, content, created_at)
+                VALUES (?, ?, 'Mestre Supremo', 'gm', 'system', 'Campanha inicial criada.', ?)
+                """,
+                (camp_id, gm_id, now),
+            )
+
+
+def issue_session(conn: sqlite3.Connection, user_id: int) -> str:
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    now = utc_now()
+    expires = (now + timedelta(days=SESSION_TTL_DAYS)).isoformat()
+    conn.execute(
+        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        (token_hash, user_id, expires, now.isoformat()),
+    )
+    return raw_token
+
+
+def get_current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Token de autenticação ausente.")
+    raw_token = authorization.split(" ", 1)[1].strip()
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT s.expires_at, u.id, u.username, u.display_name, u.role
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="Sessão inválida ou expirada.")
+        if datetime.fromisoformat(row["expires_at"]) < utc_now():
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+            raise HTTPException(status_code=401, detail="Sessão expirada.")
+        return {
+            "id": row["id"],
+            "username": row["username"],
+            "display_name": row["display_name"],
+            "role": row["role"],
+        }
+
+
+# ---------- Schemas ----------
+class RegisterRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    display_name: str = Field(min_length=2, max_length=60)
+    password: str = Field(min_length=6, max_length=128)
+    role: Literal["gm", "player"] = "player"
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class CampaignCreateRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+
+
+class CampaignUpdateRequest(BaseModel):
+    name: str | None = None
+    map_url: str | None = None
+    grid_size: int | None = Field(default=None, ge=24, le=140)
+    fog_enabled: bool | None = None
+    fog_cells: list[str] | None = None
+    notice: str | None = None
+    session_diary: str | None = None
+    lore: str | None = None
+    gm_secret_notes: str | None = None
+
+
+class TokenCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    x: float = 168
+    y: float = 168
+    color: str = "#38bdf8"
+    size: int = Field(default=44, ge=20, le=140)
+    owner_user_id: int | None = None
+    is_visible_to_players: bool = True
+
+
+class TokenUpdateRequest(BaseModel):
+    name: str | None = None
+    x: float | None = None
+    y: float | None = None
+    color: str | None = None
+    size: int | None = Field(default=None, ge=20, le=140)
+    owner_user_id: int | None = None
+    is_visible_to_players: bool | None = None
+
+
+class SheetCreateRequest(BaseModel):
+    character_name: str = Field(min_length=1, max_length=80)
+    user_id: int | None = None
+    is_npc: bool = False
+    class_role: str = ""
+    level: int = Field(default=1, ge=1, le=30)
+    hp_current: int = 20
+    hp_max: int = 20
+    mp_current: int = 10
+    mp_max: int = 10
+    stats: dict[str, int] = Field(
+        default_factory=lambda: {"FOR": 10, "DES": 10, "CON": 10, "INT": 10, "SAB": 10, "CAR": 10}
+    )
+    inventory: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class SheetUpdateRequest(BaseModel):
+    character_name: str | None = None
+    user_id: int | None = None
+    is_npc: bool | None = None
+    class_role: str | None = None
+    level: int | None = Field(default=None, ge=1, le=30)
+    hp_current: int | None = None
+    hp_max: int | None = None
+    mp_current: int | None = None
+    mp_max: int | None = None
+    stats: dict[str, int] | None = None
+    inventory: list[str] | None = None
+    notes: str | None = None
+
+
+class RollRequest(BaseModel):
+    sides: int
+    count: int = Field(default=1, ge=1, le=20)
+    modifier: int = Field(default=0, ge=-50, le=50)
+    label: str = ""
+
+
+class ChatRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=1000)
+    kind: Literal["chat", "notice"] = "chat"
+
+
+# ---------- Rotas ----------
+@app.get("/health")
+def health():
+    return {"status": "ok", "timestamp": iso_now()}
+
+
+@app.post("/auth/register", status_code=201)
+def register(payload: RegisterRequest):
+    username = payload.username.strip().lower()
+    with get_conn() as conn:
+        exists = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        if exists:
+            raise HTTPException(status_code=409, detail="Nome de usuário já existe.")
+        pw_hash, salt = hash_password(payload.password)
+        now = iso_now()
+        cur = conn.execute(
+            "INSERT INTO users (username, display_name, role, password_hash, salt, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (username, payload.display_name.strip(), payload.role, pw_hash, salt, now),
+        )
+        user_id = cur.lastrowid
+        token = issue_session(conn, user_id)
+
+        camp = conn.execute("SELECT id FROM campaigns ORDER BY id ASC LIMIT 1").fetchone()
+        if camp and payload.role == "player":
+            conn.execute(
+                """
+                INSERT INTO sheets (campaign_id, user_id, character_name, is_npc, class_role, level,
+                    hp_current, hp_max, mp_current, mp_max, stats_json, inventory_json, notes, updated_at)
+                VALUES (?, ?, ?, 0, 'Aventureiro', 1, 20, 20, 10, 10,
+                    '{"FOR":10,"DES":10,"CON":10,"INT":10,"SAB":10,"CAR":10}', '[]', '', ?)
+                """,
+                (camp["id"], user_id, payload.display_name.strip(), now),
+            )
+
+    return {
+        "token": token,
+        "user": {
+            "id": user_id,
+            "username": username,
+            "display_name": payload.display_name.strip(),
+            "role": payload.role,
+        },
     }
-  });
-});
 
-el("btn-zoom-in").addEventListener("click", () => { state.zoom = Math.min(2.5, state.zoom * 1.15); drawCanvas(); });
-el("btn-zoom-out").addEventListener("click", () => { state.zoom = Math.max(0.4, state.zoom * 0.85); drawCanvas(); });
-el("btn-zoom-reset").addEventListener("click", () => { state.zoom = 1; state.camX = 0; state.camY = 0; drawCanvas(); });
 
-el("btn-tool-fog").addEventListener("click", () => {
-  state.fogPaintMode = !state.fogPaintMode;
-  el("btn-tool-fog").textContent = `Pintar Névoa: ${state.fogPaintMode ? "ON" : "OFF"}`;
-});
+@app.post("/auth/login")
+def login(payload: LoginRequest):
+    username = payload.username.strip().lower()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, username, display_name, role, password_hash, salt FROM users WHERE username = ?",
+            (username,),
+        ).fetchone()
+        if not row or not verify_password(payload.password, row["password_hash"], row["salt"]):
+            raise HTTPException(status_code=401, detail="Usuário ou senha inválidos.")
+        token = issue_session(conn, row["id"])
 
-el("map-config-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  await api(`/campaigns/${state.campaignId}`, {
-    method: "PUT",
-    body: JSON.stringify({
-      map_url: el("map-url-input").value,
-      grid_size: Number(el("grid-size-input").value || 56),
-      fog_enabled: el("fog-enabled-input").checked,
-    }),
-  });
-  refreshCampaignState();
-});
+    return {
+        "token": token,
+        "user": {
+            "id": row["id"],
+            "username": row["username"],
+            "display_name": row["display_name"],
+            "role": row["role"],
+        },
+    }
 
-el("token-create-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const ownerVal = el("token-owner-select").value;
-  await api(`/campaigns/${state.campaignId}/tokens`, {
-    method: "POST",
-    body: JSON.stringify({
-      name: el("token-name-input").value,
-      color: el("token-color-input").value,
-      owner_user_id: ownerVal ? Number(ownerVal) : null,
-      is_visible_to_players: el("token-visible-input").checked,
-    }),
-  });
-  el("token-name-input").value = "";
-  refreshCampaignState();
-});
 
-el("gm-token-list").addEventListener("click", async (e) => {
-  const delId = e.target.dataset.delToken;
-  const visId = e.target.dataset.toggleVis;
-  if (delId) {
-    await api(`/campaigns/${state.campaignId}/tokens/${delId}`, { method: "DELETE" });
-    refreshCampaignState();
-  } else if (visId) {
-    await api(`/campaigns/${state.campaignId}/tokens/${visId}`, {
-      method: "PUT",
-      body: JSON.stringify({ is_visible_to_players: e.target.dataset.vis === "1" }),
-    });
-    refreshCampaignState();
-  }
-});
+@app.post("/auth/logout")
+def logout(authorization: str | None = Header(default=None), user: dict = Depends(get_current_user)):
+    if authorization and authorization.lower().startswith("bearer "):
+        raw_token = authorization.split(" ", 1)[1].strip()
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        with get_conn() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+    return {"ok": True}
 
-el("notice-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const txt = el("notice-input").value.trim();
-  if (!txt) return;
-  await api(`/campaigns/${state.campaignId}/chat`, {
-    method: "POST",
-    body: JSON.stringify({ content: txt, kind: "notice" }),
-  });
-  el("notice-input").value = "";
-  refreshCampaignState();
-});
 
-el("btn-new-sheet").addEventListener("click", () => el("new-sheet-form").classList.toggle("hidden"));
+@app.get("/users")
+def list_users(user: dict = Depends(get_current_user)):
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, username, display_name, role FROM users ORDER BY display_name ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
 
-el("new-sheet-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const ownerVal = el("sheet-new-owner").value;
-  await api(`/campaigns/${state.campaignId}/sheets`, {
-    method: "POST",
-    body: JSON.stringify({
-      character_name: el("sheet-new-name").value,
-      user_id: ownerVal ? Number(ownerVal) : null,
-      is_npc: el("sheet-new-npc").checked,
-      class_role: el("sheet-new-class").value,
-      level: Number(el("sheet-new-level").value || 1),
-    }),
-  });
-  e.target.reset();
-  e.target.classList.add("hidden");
-  refreshCampaignState();
-});
 
-el("sheets-grid").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const form = e.target.closest(".sheet-card");
-  if (!form) return;
-  const sheetId = form.dataset.sheetId;
-  const fd = new FormData(form);
-  const stats = {};
-  for (const k of ["FOR", "DES", "CON", "INT", "SAB", "CAR"]) {
-    stats[k] = Number(fd.get(`stat_${k}`) || 10);
-  }
-  const inventory = String(fd.get("inventory") || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+@app.get("/campaigns")
+def list_campaigns(user: dict = Depends(get_current_user)):
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, name, owner_id, updated_at FROM campaigns ORDER BY id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
 
-  await api(`/campaigns/${state.campaignId}/sheets/${sheetId}`, {
-    method: "PUT",
-    body: JSON.stringify({
-      character_name: fd.get("character_name"),
-      class_role: fd.get("class_role"),
-      level: Number(fd.get("level") || 1),
-      hp_current: Number(fd.get("hp_current") || 0),
-      hp_max: Number(fd.get("hp_max") || 1),
-      mp_current: Number(fd.get("mp_current") || 0),
-      mp_max: Number(fd.get("mp_max") || 0),
-      stats,
-      inventory,
-      notes: fd.get("notes"),
-    }),
-  });
-  alert("Ficha salva!");
-  refreshCampaignState();
-});
 
-el("create-campaign-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const created = await api("/campaigns", {
-    method: "POST",
-    body: JSON.stringify({ name: el("new-campaign-name").value }),
-  });
-  el("new-campaign-name").value = "";
-  state.campaignId = created.id;
-  localStorage.setItem(STORAGE_KEYS.campaignId, String(created.id));
-  refreshAll();
-});
+@app.post("/campaigns", status_code=201)
+def create_campaign(payload: CampaignCreateRequest, user: dict = Depends(get_current_user)):
+    if user["role"] != "gm":
+        raise HTTPException(status_code=403, detail="Apenas o Mestre pode criar campanhas.")
+    now = iso_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO campaigns (name, owner_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (payload.name.strip(), user["id"], now, now),
+        )
+        camp_id = cur.lastrowid
+    return {"id": camp_id, "name": payload.name.strip()}
 
-async function saveCampaignNotes(patch) {
-  await api(`/campaigns/${state.campaignId}`, { method: "PUT", body: JSON.stringify(patch) });
-  alert("Salvo!");
-  refreshCampaignState();
-}
 
-el("btn-save-diary").addEventListener("click", () => saveCampaignNotes({ session_diary: el("diary-text").value }));
-el("btn-save-lore").addEventListener("click", () => saveCampaignNotes({ lore: el("lore-text").value }));
-el("btn-save-secrets").addEventListener("click", () => saveCampaignNotes({ gm_secret_notes: el("gm-secrets-text").value }));
+def serialize_campaign(conn: sqlite3.Connection, camp_id: int, user: dict) -> dict[str, Any]:
+    camp = conn.execute("SELECT * FROM campaigns WHERE id = ?", (camp_id,)).fetchone()
+    if not camp:
+        raise HTTPException(status_code=404, detail="Campanha não encontrada.")
 
-el("chat-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const content = el("chat-input").value.trim();
-  if (!content) return;
-  await api(`/campaigns/${state.campaignId}/chat`, {
-    method: "POST",
-    body: JSON.stringify({ content, kind: "chat" }),
-  });
-  el("chat-input").value = "";
-  refreshCampaignState();
-});
+    is_gm = user["role"] == "gm"
+    token_query = (
+        "SELECT * FROM tokens WHERE campaign_id = ? ORDER BY id ASC"
+        if is_gm
+        else "SELECT * FROM tokens WHERE campaign_id = ? AND is_visible_to_players = 1 ORDER BY id ASC"
+    )
+    tokens = [
+        {
+            "id": r["id"],
+            "campaign_id": r["campaign_id"],
+            "name": r["name"],
+            "x": r["x"],
+            "y": r["y"],
+            "color": r["color"],
+            "size": r["size"],
+            "owner_user_id": r["owner_user_id"],
+            "is_visible_to_players": bool(r["is_visible_to_players"]),
+            "updated_at": r["updated_at"],
+        }
+        for r in conn.execute(token_query, (camp_id,)).fetchall()
+    ]
 
-window.addEventListener("resize", resizeCanvas);
-el("api-url-input").value = state.apiUrl;
-resizeCanvas();
+    if is_gm:
+        sheet_rows = conn.execute(
+            "SELECT * FROM sheets WHERE campaign_id = ? ORDER BY is_npc ASC, id ASC", (camp_id,)
+        ).fetchall()
+    else:
+        sheet_rows = conn.execute(
+            "SELECT * FROM sheets WHERE campaign_id = ? AND user_id = ? ORDER BY id ASC",
+            (camp_id, user["id"]),
+        ).fetchall()
 
-if (state.token && state.user) {
-  showApp();
-} else {
-  showAuth();
-}
+    sheets = [
+        {
+            "id": r["id"],
+            "campaign_id": r["campaign_id"],
+            "user_id": r["user_id"],
+            "character_name": r["character_name"],
+            "is_npc": bool(r["is_npc"]),
+            "class_role": r["class_role"],
+            "level": r["level"],
+            "hp_current": r["hp_current"],
+            "hp_max": r["hp_max"],
+            "mp_current": r["mp_current"],
+            "mp_max": r["mp_max"],
+            "stats": json.loads(r["stats_json"] or "{}"),
+            "inventory": json.loads(r["inventory_json"] or "[]"),
+            "notes": r["notes"],
+            "updated_at": r["updated_at"],
+        }
+        for r in sheet_rows
+    ]
+
+    messages = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM chat_messages WHERE campaign_id = ? ORDER BY id DESC LIMIT 80",
+            (camp_id,),
+        ).fetchall()
+    ]
+    messages.reverse()
+
+    return {
+        "id": camp["id"],
+        "name": camp["name"],
+        "owner_id": camp["owner_id"],
+        "map_url": camp["map_url"],
+        "grid_size": camp["grid_size"],
+        "fog_enabled": bool(camp["fog_enabled"]),
+        "fog_cells": json.loads(camp["fog_cells_json"] or "[]"),
+        "notice": camp["notice"],
+        "session_diary": camp["session_diary"],
+        "lore": camp["lore"],
+        "gm_secret_notes": camp["gm_secret_notes"] if is_gm else None,
+        "updated_at": camp["updated_at"],
+        "tokens": tokens,
+        "sheets": sheets,
+        "messages": messages,
+    }
+
+
+@app.get("/campaigns/{campaign_id}/state")
+def get_campaign_state(campaign_id: int, user: dict = Depends(get_current_user)):
+    with get_conn() as conn:
+        return serialize_campaign(conn, campaign_id, user)
+
+
+@app.put("/campaigns/{campaign_id}")
+def update_campaign(campaign_id: int, payload: CampaignUpdateRequest, user: dict = Depends(get_current_user)):
+    if user["role"] != "gm":
+        raise HTTPException(status_code=403, detail="Apenas o Mestre pode alterar a campanha.")
+
+    with get_conn() as conn:
+        camp = conn.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        if not camp:
+            raise HTTPException(status_code=404, detail="Campanha não encontrada.")
+
+        updates: list[str] = []
+        params: list[Any] = []
+
+        fields = {
+            "name": payload.name.strip() if payload.name is not None else None,
+            "map_url": payload.map_url.strip() if payload.map_url is not None else None,
+            "grid_size": payload.grid_size,
+            "fog_enabled": int(payload.fog_enabled) if payload.fog_enabled is not None else None,
+            "fog_cells_json": json.dumps(payload.fog_cells) if payload.fog_cells is not None else None,
+            "notice": payload.notice,
+            "session_diary": payload.session_diary,
+            "lore": payload.lore,
+            "gm_secret_notes": payload.gm_secret_notes,
+        }
+        for col, val in fields.items():
+            if val is not None:
+                updates.append(f"{col} = ?")
+                params.append(val)
+
+        now = iso_now()
+        updates.append("updated_at = ?")
+        params.append(now)
+        params.append(campaign_id)
+
+        conn.execute(f"UPDATE campaigns SET {', '.join(updates)} WHERE id = ?", params)
+
+        if payload.notice is not None and payload.notice.strip():
+            conn.execute(
+                """
+                INSERT INTO chat_messages (campaign_id, user_id, author_name, author_role, kind, content, created_at)
+                VALUES (?, ?, ?, 'gm', 'notice', ?, ?)
+                """,
+                (campaign_id, user["id"], user["display_name"], payload.notice.strip(), now),
+            )
+
+        return serialize_campaign(conn, campaign_id, user)
+
+
+@app.post("/campaigns/{campaign_id}/tokens", status_code=201)
+def create_token(campaign_id: int, payload: TokenCreateRequest, user: dict = Depends(get_current_user)):
+    if user["role"] != "gm":
+        raise HTTPException(status_code=403, detail="Apenas o Mestre pode criar tokens.")
+    now = iso_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO tokens (campaign_id, name, x, y, color, size, owner_user_id, is_visible_to_players, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                campaign_id,
+                payload.name.strip(),
+                payload.x,
+                payload.y,
+                payload.color,
+                payload.size,
+                payload.owner_user_id,
+                int(payload.is_visible_to_players),
+                now,
+            ),
+        )
+        conn.execute("UPDATE campaigns SET updated_at = ? WHERE id = ?", (now, campaign_id))
+        row = conn.execute("SELECT * FROM tokens WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+@app.put("/campaigns/{campaign_id}/tokens/{token_id}")
+def update_token(campaign_id: int, token_id: int, payload: TokenUpdateRequest, user: dict = Depends(get_current_user)):
+    with get_conn() as conn:
+        tok = conn.execute(
+            "SELECT * FROM tokens WHERE id = ? AND campaign_id = ?", (token_id, campaign_id)
+        ).fetchone()
+        if not tok:
+            raise HTTPException(status_code=404, detail="Token não encontrado.")
+
+        is_gm = user["role"] == "gm"
+        is_owner = tok["owner_user_id"] == user["id"]
+        if not is_gm and not is_owner:
+            raise HTTPException(status_code=403, detail="Você não tem permissão para mover este token.")
+
+        updates: list[str] = []
+        params: list[Any] = []
+
+        if payload.x is not None:
+            updates.append("x = ?")
+            params.append(payload.x)
+        if payload.y is not None:
+            updates.append("y = ?")
+            params.append(payload.y)
+
+        if is_gm:
+            gm_map = {
+                "name": payload.name.strip() if payload.name is not None else None,
+                "color": payload.color,
+                "size": payload.size,
+                "owner_user_id": payload.owner_user_id,
+                "is_visible_to_players": int(payload.is_visible_to_players)
+                if payload.is_visible_to_players is not None
+                else None,
+            }
+            for col, val in gm_map.items():
+                if val is not None:
+                    updates.append(f"{col} = ?")
+                    params.append(val)
+
+        now = iso_now()
+        updates.append("updated_at = ?")
+        params.append(now)
+        params.extend([token_id, campaign_id])
+
+        conn.execute(f"UPDATE tokens SET {', '.join(updates)} WHERE id = ? AND campaign_id = ?", params)
+        conn.execute("UPDATE campaigns SET updated_at = ? WHERE id = ?", (now, campaign_id))
+        row = conn.execute("SELECT * FROM tokens WHERE id = ?", (token_id,)).fetchone()
+    return dict(row)
+
+
+@app.delete("/campaigns/{campaign_id}/tokens/{token_id}")
+def delete_token(campaign_id: int, token_id: int, user: dict = Depends(get_current_user)):
+    if user["role"] != "gm":
+        raise HTTPException(status_code=403, detail="Apenas o Mestre pode remover tokens.")
+    now = iso_now()
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM tokens WHERE id = ? AND campaign_id = ?", (token_id, campaign_id))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Token não encontrado.")
+        conn.execute("UPDATE campaigns SET updated_at = ? WHERE id = ?", (now, campaign_id))
+    return {"ok": True}
+
+
+@app.post("/campaigns/{campaign_id}/sheets", status_code=201)
+def create_sheet(campaign_id: int, payload: SheetCreateRequest, user: dict = Depends(get_current_user)):
+    if user["role"] != "gm":
+        raise HTTPException(status_code=403, detail="Apenas o Mestre pode criar fichas de NPC/jogadores.")
+    now = iso_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO sheets (
+                campaign_id, user_id, character_name, is_npc, class_role, level,
+                hp_current, hp_max, mp_current, mp_max, stats_json, inventory_json, notes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                campaign_id,
+                payload.user_id,
+                payload.character_name.strip(),
+                int(payload.is_npc),
+                payload.class_role.strip(),
+                payload.level,
+                payload.hp_current,
+                payload.hp_max,
+                payload.mp_current,
+                payload.mp_max,
+                json.dumps(payload.stats),
+                json.dumps(payload.inventory),
+                payload.notes,
+                now,
+            ),
+        )
+        conn.execute("UPDATE campaigns SET updated_at = ? WHERE id = ?", (now, campaign_id))
+        sheet_id = cur.lastrowid
+    return {"id": sheet_id}
+
+
+@app.put("/campaigns/{campaign_id}/sheets/{sheet_id}")
+def update_sheet(campaign_id: int, sheet_id: int, payload: SheetUpdateRequest, user: dict = Depends(get_current_user)):
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM sheets WHERE id = ? AND campaign_id = ?", (sheet_id, campaign_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Ficha não encontrada.")
+
+        is_gm = user["role"] == "gm"
+        if not is_gm and row["user_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="Você só pode editar sua própria ficha.")
+
+        updates: list[str] = []
+        params: list[Any] = []
+
+        if payload.character_name is not None:
+            updates.append("character_name = ?")
+            params.append(payload.character_name.strip())
+        if payload.class_role is not None:
+            updates.append("class_role = ?")
+            params.append(payload.class_role.strip())
+        if payload.level is not None:
+            updates.append("level = ?")
+            params.append(payload.level)
+        if payload.hp_current is not None:
+            updates.append("hp_current = ?")
+            params.append(payload.hp_current)
+        if payload.hp_max is not None:
+            updates.append("hp_max = ?")
+            params.append(payload.hp_max)
+        if payload.mp_current is not None:
+            updates.append("mp_current = ?")
+            params.append(payload.mp_current)
+        if payload.mp_max is not None:
+            updates.append("mp_max = ?")
+            params.append(payload.mp_max)
+        if payload.stats is not None:
+            updates.append("stats_json = ?")
+            params.append(json.dumps(payload.stats))
+        if payload.inventory is not None:
+            updates.append("inventory_json = ?")
+            params.append(json.dumps(payload.inventory))
+        if payload.notes is not None:
+            updates.append("notes = ?")
+            params.append(payload.notes)
+        if is_gm and payload.is_npc is not None:
+            updates.append("is_npc = ?")
+            params.append(int(payload.is_npc))
+        if is_gm and "user_id" in payload.model_fields_set:
+            updates.append("user_id = ?")
+            params.append(payload.user_id)
+
+        now = iso_now()
+        updates.append("updated_at = ?")
+        params.append(now)
+        params.extend([sheet_id, campaign_id])
+
+        conn.execute(f"UPDATE sheets SET {', '.join(updates)} WHERE id = ? AND campaign_id = ?", params)
+        conn.execute("UPDATE campaigns SET updated_at = ? WHERE id = ?", (now, campaign_id))
+    return {"ok": True}
+
+
+@app.post("/campaigns/{campaign_id}/rolls", status_code=201)
+def roll_dice(campaign_id: int, payload: RollRequest, user: dict = Depends(get_current_user)):
+    if payload.sides not in (4, 6, 8, 10, 12, 20, 100):
+        raise HTTPException(status_code=400, detail="Dado inválido.")
+    rolls = [secrets.randbelow(payload.sides) + 1 for _ in range(payload.count)]
+    total = sum(rolls) + payload.modifier
+    mod_txt = f"{payload.modifier:+d}" if payload.modifier else ""
+    label_txt = f" ({payload.label})" if payload.label.strip() else ""
+    text = f"{payload.count}d{payload.sides}{mod_txt}{label_txt} = {total} {rolls}"
+
+    now = iso_now()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO chat_messages (campaign_id, user_id, author_name, author_role, kind, content, created_at)
+            VALUES (?, ?, ?, ?, 'roll', ?, ?)
+            """,
+            (campaign_id, user["id"], user["display_name"], user["role"], text, now),
+        )
+        conn.execute("UPDATE campaigns SET updated_at = ? WHERE id = ?", (now, campaign_id))
+    return {"rolls": rolls, "modifier": payload.modifier, "total": total, "text": text}
+
+
+@app.post("/campaigns/{campaign_id}/chat", status_code=201)
+def post_chat(campaign_id: int, payload: ChatRequest, user: dict = Depends(get_current_user)):
+    kind = "notice" if (payload.kind == "notice" and user["role"] == "gm") else "chat"
+    now = iso_now()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO chat_messages (campaign_id, user_id, author_name, author_role, kind, content, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (campaign_id, user["id"], user["display_name"], user["role"], kind, payload.content.strip(), now),
+        )
+        if kind == "notice":
+            conn.execute(
+                "UPDATE campaigns SET notice = ?, updated_at = ? WHERE id = ?",
+                (payload.content.strip(), now, campaign_id),
+            )
+        else:
+            conn.execute("UPDATE campaigns SET updated_at = ? WHERE id = ?", (now, campaign_id))
+    return {"ok": True}
