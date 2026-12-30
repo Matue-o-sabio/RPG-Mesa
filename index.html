@@ -1,1 +1,283 @@
 
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Mesa VTT — RPG de Mesa</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Topbar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div>
+          <strong id="campaign-title">Mesa VTT</strong>
+          <small id="status-pill" class="pill pill-off">Offline</small>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <select id="campaign-select" class="input-sm hidden" aria-label="Campanha"></select>
+        <button id="btn-server-config" class="btn btn-ghost btn-sm" type="button">Servidor</button>
+        <button id="btn-logout" class="btn btn-ghost btn-sm hidden" type="button">Sair</button>
+      </div>
+    </header>
+
+    <!-- Banner de Aviso do Mestre -->
+    <div id="notice-banner" class="notice-banner hidden"></div>
+
+    <!-- Modal / Painel de Configuração do Servidor -->
+    <dialog id="server-dialog" class="dialog">
+      <form method="dialog" class="dialog-card" id="server-form">
+        <h3>Configurar Servidor Python</h3>
+        <label class="field">
+          <span>URL base da API (sem barra no final)</span>
+          <input id="api-url-input" type="url" required placeholder="http://127.0.0.1:8000" />
+        </label>
+        <p class="hint">
+          Exemplos: <code>http://127.0.0.1:8000</code>, <code>http://192.168.0.15:8000</code> ou URL HTTPS de túnel.
+        </p>
+        <div class="row-gap">
+          <button id="btn-test-health" class="btn btn-secondary" type="button">Testar /health</button>
+          <span id="health-result" class="muted"></span>
+        </div>
+        <div class="dialog-actions">
+          <button class="btn btn-ghost" value="cancel">Cancelar</button>
+          <button class="btn btn-primary" id="btn-save-api" type="submit">Salvar</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Tela de Autenticação -->
+    <main id="auth-view" class="auth-wrap">
+      <section class="card auth-card">
+        <div class="auth-tabs">
+          <button id="tab-login" class="tab-btn active" type="button">Entrar</button>
+          <button id="tab-register" class="tab-btn" type="button">Cadastrar</button>
+        </div>
+
+        <form id="login-form" class="stack">
+          <label class="field">
+            <span>Usuário</span>
+            <input name="username" required autocomplete="username" placeholder="mestre ou jogador1" />
+          </label>
+          <label class="field">
+            <span>Senha</span>
+            <input name="password" type="password" required autocomplete="current-password" placeholder="••••••" />
+          </label>
+          <button class="btn btn-primary" type="submit">Entrar na Mesa</button>
+          <p class="hint">Seed inicial: <code>mestre</code> / <code>mestre123</code> · <code>jogador1</code> / <code>jogador123</code></p>
+        </form>
+
+        <form id="register-form" class="stack hidden">
+          <label class="field">
+            <span>Nome exibido</span>
+            <input name="display_name" required placeholder="Ex.: Thorin" />
+          </label>
+          <label class="field">
+            <span>Usuário</span>
+            <input name="username" required minlength="3" placeholder="min. 3 caracteres" />
+          </label>
+          <label class="field">
+            <span>Senha</span>
+            <input name="password" type="password" required minlength="6" placeholder="min. 6 caracteres" />
+          </label>
+          <label class="field">
+            <span>Perfil</span>
+            <select name="role">
+              <option value="player">Jogador</option>
+              <option value="gm">Mestre (GM)</option>
+            </select>
+          </label>
+          <button class="btn btn-primary" type="submit">Criar Conta</button>
+        </form>
+
+        <p id="auth-error" class="error-text hidden"></p>
+      </section>
+    </main>
+
+    <!-- Área Principal (3 Abas) -->
+    <main id="app-view" class="app-main hidden">
+      <!-- ABA 1: MESA / MAPA -->
+      <section id="tab-map" class="tab-panel active">
+        <div class="map-layout">
+          <div class="canvas-box">
+            <div class="canvas-toolbar">
+              <button id="btn-zoom-in" class="btn btn-sm btn-ghost" type="button">+</button>
+              <button id="btn-zoom-out" class="btn btn-sm btn-ghost" type="button">-</button>
+              <button id="btn-zoom-reset" class="btn btn-sm btn-ghost" type="button">100%</button>
+              <button id="btn-tool-fog" class="btn btn-sm btn-ghost gm-only" type="button">Pintar Névoa: OFF</button>
+              <span id="canvas-hint" class="muted">Arraste tokens · 2 dedos/roda para zoom</span>
+            </div>
+            <canvas id="map-canvas"></canvas>
+          </div>
+
+          <aside class="side-stack">
+            <!-- Rolagem de Dados -->
+            <div class="card">
+              <h3>Rolagem de Dados</h3>
+              <div class="dice-grid">
+                <button class="btn btn-dice" data-dice="4" type="button">d4</button>
+                <button class="btn btn-dice" data-dice="6" type="button">d6</button>
+                <button class="btn btn-dice" data-dice="8" type="button">d8</button>
+                <button class="btn btn-dice" data-dice="10" type="button">d10</button>
+                <button class="btn btn-dice" data-dice="12" type="button">d12</button>
+                <button class="btn btn-dice" data-dice="20" type="button">d20</button>
+              </div>
+              <div class="row-gap mt-2">
+                <label class="field compact">
+                  <span>Qtd</span>
+                  <input id="dice-count" type="number" min="1" max="20" value="1" />
+                </label>
+                <label class="field compact">
+                  <span>Mod</span>
+                  <input id="dice-mod" type="number" min="-50" max="50" value="0" />
+                </label>
+                <label class="field grow">
+                  <span>Rótulo</span>
+                  <input id="dice-label" placeholder="Ataque, Furtividade..." />
+                </label>
+              </div>
+              <div id="dice-log" class="log-box mt-2"></div>
+            </div>
+
+            <!-- Controles do Mestre (Mapa / Tokens / Aviso) -->
+            <div class="card gm-only">
+              <h3>Controles do Mestre</h3>
+              <form id="map-config-form" class="stack">
+                <label class="field">
+                  <span>URL do Mapa / Fundo</span>
+                  <input id="map-url-input" type="url" placeholder="https://..." />
+                </label>
+                <div class="row-gap">
+                  <label class="field compact">
+                    <span>Grid (px)</span>
+                    <input id="grid-size-input" type="number" min="24" max="140" value="56" />
+                  </label>
+                  <label class="check-inline">
+                    <input id="fog-enabled-input" type="checkbox" />
+                    <span>Névoa ativa</span>
+                  </label>
+                </div>
+                <button class="btn btn-secondary btn-sm" type="submit">Salvar Mapa</button>
+              </form>
+
+              <hr class="sep" />
+
+              <form id="token-create-form" class="stack">
+                <strong>Novo Token</strong>
+                <div class="row-gap">
+                  <input id="token-name-input" placeholder="Nome" required />
+                  <input id="token-color-input" type="color" value="#38bdf8" />
+                </div>
+                <div class="row-gap">
+                  <select id="token-owner-select" class="grow">
+                    <option value="">Sem dono (NPC/Monstro)</option>
+                  </select>
+                  <label class="check-inline">
+                    <input id="token-visible-input" type="checkbox" checked />
+                    <span>Visível</span>
+                  </label>
+                </div>
+                <button class="btn btn-primary btn-sm" type="submit">Adicionar Token</button>
+              </form>
+
+              <div id="gm-token-list" class="token-list mt-2"></div>
+
+              <hr class="sep" />
+
+              <form id="notice-form" class="row-gap">
+                <input id="notice-input" class="grow" placeholder="Enviar aviso para a mesa..." />
+                <button class="btn btn-secondary btn-sm" type="submit">Avisar</button>
+              </form>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ABA 2: FICHAS -->
+      <section id="tab-sheets" class="tab-panel">
+        <div class="sheets-header">
+          <h2>Fichas</h2>
+          <button id="btn-new-sheet" class="btn btn-primary btn-sm gm-only" type="button">+ Nova Ficha</button>
+        </div>
+
+        <form id="new-sheet-form" class="card stack hidden gm-only mb-3">
+          <h3>Criar Ficha</h3>
+          <div class="row-gap">
+            <input id="sheet-new-name" placeholder="Nome do personagem/NPC" required class="grow" />
+            <select id="sheet-new-owner">
+              <option value="">NPC / Sem jogador</option>
+            </select>
+            <label class="check-inline">
+              <input id="sheet-new-npc" type="checkbox" />
+              <span>NPC</span>
+            </label>
+          </div>
+          <div class="row-gap">
+            <input id="sheet-new-class" placeholder="Classe / Papel" class="grow" />
+            <input id="sheet-new-level" type="number" min="1" max="30" value="1" class="w-20" />
+            <button class="btn btn-primary btn-sm" type="submit">Criar</button>
+          </div>
+        </form>
+
+        <div id="sheets-grid" class="sheets-grid"></div>
+      </section>
+
+      <!-- ABA 3: CAMPANHA / NOTAS -->
+      <section id="tab-campaign" class="tab-panel">
+        <div class="campaign-grid">
+          <div class="stack">
+            <div class="card gm-only">
+              <h3>Gerenciar Campanhas</h3>
+              <form id="create-campaign-form" class="row-gap">
+                <input id="new-campaign-name" class="grow" placeholder="Nome da nova campanha..." required />
+                <button class="btn btn-primary btn-sm" type="submit">Criar</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <h3>Diário de Sessões</h3>
+              <textarea id="diary-text" rows="5" class="textarea"></textarea>
+              <button id="btn-save-diary" class="btn btn-secondary btn-sm mt-2 gm-only" type="button">Salvar Diário</button>
+            </div>
+
+            <div class="card">
+              <h3>Lore da Campanha</h3>
+              <textarea id="lore-text" rows="5" class="textarea"></textarea>
+              <button id="btn-save-lore" class="btn btn-secondary btn-sm mt-2 gm-only" type="button">Salvar Lore</button>
+            </div>
+
+            <div class="card gm-only">
+              <h3>Notas Secretas do Mestre</h3>
+              <textarea id="gm-secrets-text" rows="5" class="textarea"></textarea>
+              <button id="btn-save-secrets" class="btn btn-primary btn-sm mt-2" type="button">Salvar Notas Secretas</button>
+            </div>
+          </div>
+
+          <div class="card chat-card">
+            <h3>Chat & Log Persistente</h3>
+            <div id="chat-messages" class="chat-box"></div>
+            <form id="chat-form" class="row-gap mt-2">
+              <input id="chat-input" class="grow" placeholder="Escreva uma mensagem..." required />
+              <button class="btn btn-primary btn-sm" type="submit">Enviar</button>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Navegação Inferior Mobile-First -->
+    <nav id="bottom-nav" class="bottom-nav hidden" aria-label="Abas principais">
+      <button class="nav-btn active" data-tab="map" type="button">Mesa</button>
+      <button class="nav-btn" data-tab="sheets" type="button">Fichas</button>
+      <button class="nav-btn" data-tab="campaign" type="button">Campanha</button>
+    </nav>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
